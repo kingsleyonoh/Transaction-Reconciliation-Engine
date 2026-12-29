@@ -85,12 +85,25 @@ func UploadHandler(ingester TransactionIngester, adapters map[string]adapter.Sou
 			return
 		}
 
-		// Try each adapter until one succeeds
+		// Try each adapter until one succeeds, enforcing maxUploadRecords during parsing
+		// when the adapter supports bounded streaming.
 		var txns []domain.IngestRequest
 		var parsed bool
 		for _, a := range adapters {
-			result, err := a.ParseFile(r.Context(), data, sourceID)
+			var (
+				result *adapter.FetchResult
+				err    error
+			)
+			if bounded, ok := a.(adapter.BoundedFileParser); ok {
+				result, err = bounded.ParseFileWithLimit(r.Context(), data, sourceID, maxUploadRecords)
+			} else {
+				result, err = a.ParseFile(r.Context(), data, sourceID)
+			}
 			if err != nil {
+				if errors.Is(err, adapter.ErrTooManyRecords) {
+					RespondError(w, http.StatusRequestEntityTooLarge, NewPayloadTooLargeError("uploaded file exceeds maximum allowed transaction count"))
+					return
+				}
 				continue // adapter doesn't support this format
 			}
 			txns = result.Transactions

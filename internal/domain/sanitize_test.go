@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -50,6 +51,18 @@ func TestRedactSecrets(t *testing.T) {
 			wantSub: "api_key=[REDACTED]",
 			notWant: "my-prod-key-999",
 		},
+		{
+			name:    "json double-quoted keys",
+			input:   `{"api_key":"secret123","access_token":"tok_abc","status":"ok"}`,
+			wantSub: `"api_key":"[REDACTED]"`,
+			notWant: "secret123",
+		},
+		{
+			name:    "single-quoted keys and values",
+			input:   `{'client_secret': 'top_secret_val', 'password': 'pw_hidden'}`,
+			wantSub: `'client_secret':'[REDACTED]'`,
+			notWant: "top_secret_val",
+		},
 	}
 
 	for _, tc := range tests {
@@ -59,6 +72,20 @@ func TestRedactSecrets(t *testing.T) {
 			assert.NotContains(t, got, tc.notWant)
 		})
 	}
+}
+
+func TestRedactSecrets_JSONPayloadPreservesValidJSON(t *testing.T) {
+	input := `{"api_key":"secret123","access_token":"tok_abc","refresh_token":"rt_xyz","client_secret":"esc\"quote","status":"ok"}`
+	got := RedactSecrets(input)
+
+	assert.True(t, json.Valid([]byte(got)), "redacted JSON payload should remain valid JSON, got: %s", got)
+	assert.NotContains(t, got, "secret123")
+	assert.NotContains(t, got, "tok_abc")
+	assert.NotContains(t, got, "rt_xyz")
+	assert.NotContains(t, got, `esc\"quote`)
+	assert.Contains(t, got, `"api_key":"[REDACTED]"`)
+	assert.Contains(t, got, `"access_token":"[REDACTED]"`)
+	assert.Contains(t, got, `"status":"ok"`)
 }
 
 func TestSanitizeAndTruncate(t *testing.T) {

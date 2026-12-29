@@ -26,6 +26,7 @@ type PayPalAdapter struct {
 	baseURL      string
 	httpClient   *http.Client
 	maxRetries   int
+	maxPages     int
 
 	// Token cache (protected by mutex).
 	mu          sync.Mutex
@@ -34,10 +35,10 @@ type PayPalAdapter struct {
 }
 
 // NewPayPalAdapter creates a new PayPalAdapter.
-// If httpClient is nil, a default client with 30s timeout is used.
+// If httpClient is nil, a default client with 30s timeout and redirect refusal is used.
 func NewPayPalAdapter(clientID, clientSecret, baseURL string, httpClient *http.Client) *PayPalAdapter {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = newDefaultHTTPClient()
 	}
 	if baseURL == "" {
 		baseURL = "https://api-m.paypal.com"
@@ -48,6 +49,7 @@ func NewPayPalAdapter(clientID, clientSecret, baseURL string, httpClient *http.C
 		baseURL:      baseURL,
 		httpClient:   httpClient,
 		maxRetries:   5,
+		maxPages:     maxPayPalPages,
 	}
 }
 
@@ -92,10 +94,14 @@ func (a *PayPalAdapter) FetchTransactions(ctx context.Context, req FetchRequest)
 
 // fetchWindow fetches all pages of transactions within a single date window.
 func (a *PayPalAdapter) fetchWindow(ctx context.Context, sourceID string, start, end time.Time) ([]domain.IngestRequest, error) {
-	var allTxns []domain.IngestRequest
-	page := 1
+	maxPages := a.maxPages
+	if maxPages <= 0 {
+		maxPages = maxPayPalPages
+	}
 
-	for page <= maxPayPalPages {
+	var allTxns []domain.IngestRequest
+
+	for page := 1; page <= maxPages; page++ {
 		resp, err := a.fetchPage(ctx, start, end, page)
 		if err != nil {
 			return nil, err
@@ -106,12 +112,11 @@ func (a *PayPalAdapter) fetchWindow(ctx context.Context, sourceID string, start,
 		}
 
 		if page >= resp.TotalPages || resp.TotalPages == 0 {
-			break
+			return allTxns, nil
 		}
-		page++
 	}
 
-	return allTxns, nil
+	return nil, fmt.Errorf("paypal: pagination cap (%d pages) reached with more records remaining", maxPages)
 }
 
 // fetchPage makes a single API call to PayPal with retries and token refresh.
@@ -162,6 +167,10 @@ func (a *PayPalAdapter) fetchPage(ctx context.Context, start, end time.Time, pag
 				return nil, fmt.Errorf("paypal: failed to parse response: %w", err)
 			}
 			return &txnResp, nil
+
+		case resp.StatusCode >= 300 && resp.StatusCode < 400:
+			// Never follow redirects to avoid leaking Authorization headers.
+			return nil, fmt.Errorf("paypal: redirect (%d) refused", resp.StatusCode)
 
 		case resp.StatusCode == http.StatusUnauthorized:
 			// Token expired — refresh once and retry.
@@ -228,7 +237,10 @@ func (a *PayPalAdapter) authenticate(ctx context.Context) error {
 
 	resp, err := a.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("token request failed: %w", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("token request cancelled: %w", ctx.Err())
+		}
+		return fmt.Errorf("token request failed: %s", domain.SanitizeAndTruncate(err.Error(), 256))
 	}
 	defer resp.Body.Close()
 
@@ -240,6 +252,9 @@ func (a *PayPalAdapter) authenticate(ctx context.Context) error {
 		return fmt.Errorf("token response exceeded maximum allowed size (%d bytes)", maxAdapterResponseBytes)
 	}
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("token exchange redirect (%d) refused", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, domain.SanitizeAndTruncate(string(respBody), 256))
 	}

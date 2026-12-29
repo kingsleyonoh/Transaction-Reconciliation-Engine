@@ -24,13 +24,14 @@ type StripeAdapter struct {
 	baseURL    string
 	httpClient *http.Client
 	maxRetries int
+	maxPages   int
 }
 
 // NewStripeAdapter creates a new StripeAdapter.
-// If httpClient is nil, a default client with 30s timeout is used.
+// If httpClient is nil, a default client with 30s timeout and redirect refusal is used.
 func NewStripeAdapter(apiKey, baseURL string, httpClient *http.Client) *StripeAdapter {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = newDefaultHTTPClient()
 	}
 	if baseURL == "" {
 		baseURL = "https://api.stripe.com"
@@ -40,6 +41,7 @@ func NewStripeAdapter(apiKey, baseURL string, httpClient *http.Client) *StripeAd
 		baseURL:    baseURL,
 		httpClient: httpClient,
 		maxRetries: 5,
+		maxPages:   maxStripePages,
 	}
 }
 
@@ -58,10 +60,15 @@ func (a *StripeAdapter) FetchTransactions(ctx context.Context, req FetchRequest)
 		return nil, fmt.Errorf("stripe: invalid request: %w", err)
 	}
 
+	maxPages := a.maxPages
+	if maxPages <= 0 {
+		maxPages = maxStripePages
+	}
+
 	var allTxns []domain.IngestRequest
 	var cursor string
 
-	for page := 0; page < maxStripePages; page++ {
+	for page := 0; page < maxPages; page++ {
 		resp, err := a.fetchPage(ctx, req, cursor)
 		if err != nil {
 			return nil, err
@@ -72,21 +79,24 @@ func (a *StripeAdapter) FetchTransactions(ctx context.Context, req FetchRequest)
 		}
 
 		if !resp.HasMore || len(resp.Data) == 0 {
-			break
+			return &FetchResult{
+				Transactions: allTxns,
+				TotalRecords: len(allTxns),
+			}, nil
 		}
 
 		// Set cursor to last transaction ID for next page; guard against repeating cursor.
 		nextCursor := resp.Data[len(resp.Data)-1].ID
 		if nextCursor == "" || nextCursor == cursor {
-			break
+			return &FetchResult{
+				Transactions: allTxns,
+				TotalRecords: len(allTxns),
+			}, nil
 		}
 		cursor = nextCursor
 	}
 
-	return &FetchResult{
-		Transactions: allTxns,
-		TotalRecords: len(allTxns),
-	}, nil
+	return nil, fmt.Errorf("stripe: pagination cap (%d pages) reached with more records remaining", maxPages)
 }
 
 // fetchPage makes a single API call to Stripe and handles retries for transient errors.
@@ -128,6 +138,10 @@ func (a *StripeAdapter) fetchPage(ctx context.Context, req FetchRequest, cursor 
 				return nil, fmt.Errorf("stripe: failed to parse response: %w", err)
 			}
 			return &listResp, nil
+
+		case resp.StatusCode >= 300 && resp.StatusCode < 400:
+			// Never follow redirects to avoid leaking Authorization headers.
+			return nil, fmt.Errorf("stripe: redirect (%d) refused", resp.StatusCode)
 
 		case resp.StatusCode == http.StatusUnauthorized:
 			// 401 — never retry, halt immediately.

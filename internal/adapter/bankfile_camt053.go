@@ -1,9 +1,11 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -17,20 +19,6 @@ func isCAMT053(content string) bool {
 }
 
 // --- CAMT.053 XML struct types ---
-
-type camt053Document struct {
-	XMLName       xml.Name          `xml:"Document"`
-	BkToCstmrStmt camt053BkToCstmr  `xml:"BkToCstmrStmt"`
-}
-
-type camt053BkToCstmr struct {
-	Stmt []camt053Statement `xml:"Stmt"`
-}
-
-type camt053Statement struct {
-	Acct    camt053Account `xml:"Acct"`
-	Entries []camt053Entry `xml:"Ntry"`
-}
 
 type camt053Account struct {
 	Ccy string `xml:"Ccy"`
@@ -75,64 +63,111 @@ type camt053Party struct {
 	Nm string `xml:"Nm"`
 }
 
-// parseCAMT053 parses CAMT.053 XML bank statement data into canonical IngestRequests.
-func (a *BankFileAdapter) parseCAMT053(data []byte, sourceID string) (*FetchResult, error) {
-	var doc camt053Document
-	if err := xml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("failed to parse CAMT.053 XML: %w", err)
-	}
+// parseCAMT053 streams CAMT.053 XML bank statement data into canonical IngestRequests.
+// If maxRecords > 0, parsing stops early with ErrTooManyRecords once the count exceeds maxRecords
+// without allocating the remaining XML entries.
+func (a *BankFileAdapter) parseCAMT053(data []byte, sourceID string, maxRecords int) (*FetchResult, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
 
 	var allTxns []domain.IngestRequest
 	var warnings []string
 
-	for _, stmt := range doc.BkToCstmrStmt.Stmt {
-		for entryIdx, entry := range stmt.Entries {
-			// Parse amount to cents.
-			amount, err := parseCAMT053Amount(entry.Amt.Value)
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("entry %d: invalid amount %q: %s", entryIdx, entry.Amt.Value, err))
-				continue
+	inStmt := false
+	acctCcy := ""
+	entryIdx := 0
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse CAMT.053 XML: %w", err)
+		}
+
+		switch elem := tok.(type) {
+		case xml.StartElement:
+			switch elem.Name.Local {
+			case "Stmt":
+				inStmt = true
+				acctCcy = ""
+				entryIdx = 0
+			case "Acct":
+				if inStmt {
+					var acct camt053Account
+					if err := dec.DecodeElement(&acct, &elem); err != nil {
+						return nil, fmt.Errorf("failed to parse CAMT.053 XML: %w", err)
+					}
+					acctCcy = acct.Ccy
+				}
+			case "Ntry":
+				if !inStmt {
+					continue
+				}
+				var entry camt053Entry
+				if err := dec.DecodeElement(&entry, &elem); err != nil {
+					return nil, fmt.Errorf("failed to parse CAMT.053 XML: %w", err)
+				}
+				curIdx := entryIdx
+				entryIdx++
+
+				// Parse amount to cents.
+				amount, err := parseCAMT053Amount(entry.Amt.Value)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("entry %d: invalid amount %q: %s", curIdx, entry.Amt.Value, err))
+					continue
+				}
+
+				// Map direction.
+				direction, err := mapCAMT053Direction(entry.CdtDbtInd)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("entry %d: %s", curIdx, err))
+					continue
+				}
+
+				// Parse booking date.
+				date, err := time.Parse("2006-01-02", entry.BookgDt.Dt)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("entry %d: invalid date %q: %s", curIdx, entry.BookgDt.Dt, err))
+					continue
+				}
+
+				if maxRecords > 0 && len(allTxns) >= maxRecords {
+					return nil, fmt.Errorf("%w (%d)", ErrTooManyRecords, maxRecords)
+				}
+
+				// Use entry-level currency (Amt Ccy attribute).
+				currency := entry.Amt.Currency
+				if currency == "" {
+					currency = acctCcy
+				}
+
+				// Extract description and counterparty from the first TxDtls.
+				description, counterparty := extractCAMT053Details(entry.NtryDtls, direction)
+
+				rawData, _ := json.Marshal(map[string]string{
+					"acct_svr_ref": entry.AcctSvcrRef,
+					"cdt_dbt_ind":  entry.CdtDbtInd,
+				})
+
+				allTxns = append(allTxns, domain.IngestRequest{
+					SourceID:     sourceID,
+					ExternalID:   entry.AcctSvcrRef,
+					Amount:       amount,
+					Currency:     currency,
+					Direction:    direction,
+					Description:  description,
+					Counterparty: counterparty,
+					OccurredAt:   date,
+					RawData:      rawData,
+				})
 			}
 
-			// Map direction.
-			direction, err := mapCAMT053Direction(entry.CdtDbtInd)
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("entry %d: %s", entryIdx, err))
-				continue
+		case xml.EndElement:
+			if elem.Name.Local == "Stmt" {
+				inStmt = false
+				acctCcy = ""
 			}
-
-			// Parse booking date.
-			date, err := time.Parse("2006-01-02", entry.BookgDt.Dt)
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("entry %d: invalid date %q: %s", entryIdx, entry.BookgDt.Dt, err))
-				continue
-			}
-
-			// Use entry-level currency (Amt Ccy attribute).
-			currency := entry.Amt.Currency
-			if currency == "" {
-				currency = stmt.Acct.Ccy
-			}
-
-			// Extract description and counterparty from the first TxDtls.
-			description, counterparty := extractCAMT053Details(entry.NtryDtls, direction)
-
-			rawData, _ := json.Marshal(map[string]string{
-				"acct_svr_ref": entry.AcctSvcrRef,
-				"cdt_dbt_ind":  entry.CdtDbtInd,
-			})
-
-			allTxns = append(allTxns, domain.IngestRequest{
-				SourceID:     sourceID,
-				ExternalID:   entry.AcctSvcrRef,
-				Amount:       amount,
-				Currency:     currency,
-				Direction:    direction,
-				Description:  description,
-				Counterparty: counterparty,
-				OccurredAt:   date,
-				RawData:      rawData,
-			})
 		}
 	}
 

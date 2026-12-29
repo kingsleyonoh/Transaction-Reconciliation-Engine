@@ -370,7 +370,9 @@ func runReconcile() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
-	db, err := repository.NewPostgresPool(cfg.DatabaseURL)
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	db, err := repository.NewPostgresPoolWithConfig(dbCtx, cfg.DatabaseURL, poolConfigFrom(cfg))
+	dbCancel()
 	if err != nil {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
@@ -427,7 +429,9 @@ func runReport() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
-	db, err := repository.NewPostgresPool(cfg.DatabaseURL)
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	db, err := repository.NewPostgresPoolWithConfig(dbCtx, cfg.DatabaseURL, poolConfigFrom(cfg))
+	dbCancel()
 	if err != nil {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
@@ -476,7 +480,9 @@ func runDiscrepancies() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
-	db, err := repository.NewPostgresPool(cfg.DatabaseURL)
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	db, err := repository.NewPostgresPoolWithConfig(dbCtx, cfg.DatabaseURL, poolConfigFrom(cfg))
+	dbCancel()
 	if err != nil {
 		log.Fatalf("failed to connect to database: %v", err)
 	}

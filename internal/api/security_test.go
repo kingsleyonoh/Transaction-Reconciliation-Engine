@@ -284,3 +284,69 @@ func TestBatchIngestHandler_UsesBulkIngesterWhenAvailable(t *testing.T) {
 	assert.Equal(t, 1, ing.batchCalls)
 	assert.Equal(t, 0, ing.singleCalls)
 }
+
+func TestDecodeJSONBody_RejectsTrailingTokens(t *testing.T) {
+	validBody, err := json.Marshal(validIngestRequest())
+	require.NoError(t, err)
+
+	t.Run("trailing second JSON object rejected", func(t *testing.T) {
+		h := IngestHandler(&mockIngester{result: domain.IngestResult{TransactionID: "tx-1", Status: domain.IngestStatusCreated}})
+		body := string(validBody) + `{"extra":true}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/transactions/ingest", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+	})
+
+	t.Run("trailing garbage bytes rejected", func(t *testing.T) {
+		h := IngestHandler(&mockIngester{result: domain.IngestResult{TransactionID: "tx-1", Status: domain.IngestStatusCreated}})
+		body := string(validBody) + ` trailing`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/transactions/ingest", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+	})
+
+	t.Run("trailing whitespace accepted", func(t *testing.T) {
+		h := IngestHandler(&mockIngester{result: domain.IngestResult{TransactionID: "tx-1", Status: domain.IngestStatusCreated}})
+		body := string(validBody) + " \n\t  "
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/transactions/ingest", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		assert.Equal(t, http.StatusCreated, rr.Code)
+	})
+}
+
+type boundedMockAdapter struct {
+	mockAdapter
+	calledWithLimit int
+	limitErr        error
+}
+
+func (b *boundedMockAdapter) ParseFileWithLimit(_ context.Context, _ []byte, _ string, maxRecords int) (*adapter.FetchResult, error) {
+	b.calledWithLimit = maxRecords
+	if b.limitErr != nil {
+		return nil, b.limitErr
+	}
+	return b.result, b.err
+}
+
+func TestUploadHandler_BoundedParserTooManyRecordsReturns413(t *testing.T) {
+	adp := &boundedMockAdapter{limitErr: fmt.Errorf("%w (%d)", adapter.ErrTooManyRecords, maxUploadRecords)}
+	h := UploadHandler(&mockIngester{}, map[string]adapter.SourceAdapter{"bankfile": adp})
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("source_id", "src-1")
+	fw, _ := mw.CreateFormFile("file", "many.mt940")
+	_, _ = fw.Write([]byte("statement data"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/files/upload", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	assert.Equal(t, maxUploadRecords, adp.calledWithLimit)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
+}

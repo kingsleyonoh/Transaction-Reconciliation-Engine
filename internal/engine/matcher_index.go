@@ -356,11 +356,24 @@ func (idx *ledgerIndex) findFuzzyAmount(gw domain.Transaction) (ScoredMatch, int
 
 	for _, rule := range idx.fuzzyRules {
 		delta := maxAmt * rule.amtTolerance
-		low := int64(math.Floor(float64(gwAbs) - delta))
-		if low < 0 {
+		lowFloat := math.Floor(float64(gwAbs) - delta)
+		var low int64
+		switch {
+		case lowFloat <= 0:
 			low = 0
+		case lowFloat >= float64(math.MaxInt64):
+			low = math.MaxInt64
+		default:
+			low = int64(lowFloat)
 		}
-		high := int64(math.Ceil(float64(gwAbs) + delta))
+
+		highFloat := math.Ceil(float64(gwAbs) + delta)
+		var high int64
+		if highFloat >= float64(math.MaxInt64) {
+			high = math.MaxInt64
+		} else {
+			high = int64(highFloat)
+		}
 
 		for d := gwDay - int64(rule.dateTolDays); d <= gwDay+int64(rule.dateTolDays); d++ {
 			bucket := idx.byCurrencyDay[currencyDayKey{currency: cur, day: d}]

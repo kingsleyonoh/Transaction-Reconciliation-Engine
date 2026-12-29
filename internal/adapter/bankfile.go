@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -30,15 +31,21 @@ func (a *BankFileAdapter) FetchTransactions(_ context.Context, _ FetchRequest) (
 
 // ParseFile detects the file format and delegates to the appropriate parser.
 func (a *BankFileAdapter) ParseFile(ctx context.Context, data []byte, sourceID string) (*FetchResult, error) {
+	return a.ParseFileWithLimit(ctx, data, sourceID, 0)
+}
+
+// ParseFileWithLimit detects the file format and parses transactions while stopping early
+// if maxRecords > 0 and the transaction count exceeds maxRecords.
+func (a *BankFileAdapter) ParseFileWithLimit(ctx context.Context, data []byte, sourceID string, maxRecords int) (*FetchResult, error) {
 	content := string(data)
 
 	// Detect MT940 format by looking for characteristic tags.
 	if isMT940(content) {
-		return a.parseMT940(content, sourceID)
+		return a.parseMT940(content, sourceID, maxRecords)
 	}
 
 	if isCAMT053(content) {
-		return a.parseCAMT053(data, sourceID)
+		return a.parseCAMT053(data, sourceID, maxRecords)
 	}
 
 	return nil, fmt.Errorf("unsupported bank file format")
@@ -68,7 +75,8 @@ type mt940Transaction struct {
 }
 
 // parseMT940 parses MT940 bank statement data into canonical IngestRequests.
-func (a *BankFileAdapter) parseMT940(content string, sourceID string) (*FetchResult, error) {
+// If maxRecords > 0, parsing stops early with ErrTooManyRecords once the count exceeds maxRecords.
+func (a *BankFileAdapter) parseMT940(content string, sourceID string, maxRecords int) (*FetchResult, error) {
 	// Normalize line endings to \n.
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 
@@ -82,8 +90,11 @@ func (a *BankFileAdapter) parseMT940(content string, sourceID string) (*FetchRes
 	var warnings []string
 
 	for blockIdx, block := range blocks {
-		stmt, blockWarnings, err := parseMT940Block(block)
+		stmt, blockWarnings, err := parseMT940Block(block, len(allTxns), maxRecords)
 		if err != nil {
+			if errors.Is(err, ErrTooManyRecords) {
+				return nil, err
+			}
 			warnings = append(warnings, fmt.Sprintf("block %d: %s", blockIdx, err.Error()))
 			continue
 		}
@@ -142,7 +153,7 @@ func splitMT940Blocks(content string) []string {
 }
 
 // parseMT940Block parses a single MT940 statement block.
-func parseMT940Block(block string) (*mt940Statement, []string, error) {
+func parseMT940Block(block string, alreadyParsed, maxRecords int) (*mt940Statement, []string, error) {
 	lines := strings.Split(block, "\n")
 	stmt := &mt940Statement{}
 	var warnings []string
@@ -151,8 +162,11 @@ func parseMT940Block(block string) (*mt940Statement, []string, error) {
 	var field86Lines []string
 	var pendingTx *mt940Transaction
 
-	flushTx := func() {
+	flushTx := func() error {
 		if pendingTx != nil {
+			if maxRecords > 0 && alreadyParsed+len(stmt.transactions) >= maxRecords {
+				return fmt.Errorf("%w (%d)", ErrTooManyRecords, maxRecords)
+			}
 			// Parse field 86 for details.
 			if len(field86Lines) > 0 {
 				raw86 := strings.Join(field86Lines, "")
@@ -165,6 +179,7 @@ func parseMT940Block(block string) (*mt940Statement, []string, error) {
 			field61Lines = nil
 			field86Lines = nil
 		}
+		return nil
 	}
 
 	for _, line := range lines {
@@ -180,7 +195,9 @@ func parseMT940Block(block string) (*mt940Statement, []string, error) {
 			}
 
 		case strings.HasPrefix(line, ":61:"):
-			flushTx()
+			if err := flushTx(); err != nil {
+				return nil, warnings, err
+			}
 			val := line[4:]
 			field61Lines = []string{val}
 			tx, err := parseMT940Field61(val)
@@ -211,7 +228,9 @@ func parseMT940Block(block string) (*mt940Statement, []string, error) {
 		}
 	}
 
-	flushTx()
+	if err := flushTx(); err != nil {
+		return nil, warnings, err
+	}
 
 	if stmt.currency == "" {
 		return stmt, warnings, fmt.Errorf("no currency found in opening balance (:60F:)")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"testing"
@@ -306,6 +307,43 @@ func TestLedgerIndex_EquivalentToBruteForce(t *testing.T) {
 	for i := range bruteResults {
 		assert.Equal(t, bruteResults[i], indexedResults[i], "mismatch at match %d", i)
 	}
+}
+
+func TestLedgerIndex_FuzzyAmount_MaxInt64DoesNotOverflow(t *testing.T) {
+	d := defaultDate()
+	gw := domain.Transaction{
+		ID: "gw-max", ExternalID: "GW-MAX", Amount: math.MaxInt64, Currency: "USD",
+		Direction: domain.DirectionCredit, OccurredAt: d,
+	}
+	lgTxns := []domain.Transaction{
+		{
+			ID: "lg-max", ExternalID: "LG-MAX", Amount: math.MaxInt64 - 1000, Currency: "USD",
+			Direction: domain.DirectionCredit, OccurredAt: d.AddDate(0, 0, 1),
+		},
+	}
+
+	scorer := NewScorer([]MatchRule{NewFuzzyAmountMatchRule(0.005, 3)}, 0.70)
+	index := newLedgerIndex(lgTxns, scorer)
+
+	sm, pos, ok := index.FindBest(gw)
+	require.True(t, ok, "MaxInt64 fuzzy match must not wrap high bound to MinInt64")
+	assert.Equal(t, 0, pos)
+	assert.Equal(t, "lg-max", sm.LedgerTxID)
+	assert.Equal(t, domain.MatchTypeFuzzyAmount, sm.MatchType)
+
+	// Also verify zero-tolerance fuzzy rule at exact MaxInt64 doesn't wrap low bound.
+	exactLG := []domain.Transaction{
+		{
+			ID: "lg-max-exact", ExternalID: "LG-MAX-EX", Amount: math.MaxInt64, Currency: "USD",
+			Direction: domain.DirectionCredit, OccurredAt: d,
+		},
+	}
+	zeroTolScorer := NewScorer([]MatchRule{NewFuzzyAmountMatchRule(0.0, 0)}, 0.70)
+	zeroIdx := newLedgerIndex(exactLG, zeroTolScorer)
+	sm2, pos2, ok2 := zeroIdx.FindBest(gw)
+	require.True(t, ok2)
+	assert.Equal(t, 0, pos2)
+	assert.Equal(t, "lg-max-exact", sm2.LedgerTxID)
 }
 
 // ---------------------------------------------------------------------------

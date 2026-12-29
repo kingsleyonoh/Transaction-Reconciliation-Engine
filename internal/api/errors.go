@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 )
 
@@ -93,7 +94,19 @@ func NewPayloadTooLargeError(msg string) APIError {
 // Returns (0, nil) on success, or the HTTP status code and structured APIError on failure.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst interface{}) (int, *APIError) {
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
-	if err := json.NewDecoder(limited).Decode(dst); err != nil {
+	dec := json.NewDecoder(limited)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apiErr := NewPayloadTooLargeError("request body exceeds maximum allowed size")
+			return http.StatusRequestEntityTooLarge, &apiErr
+		}
+		apiErr := NewValidationError("invalid JSON body", nil)
+		return http.StatusBadRequest, &apiErr
+	}
+	// Reject any trailing non-whitespace tokens after the first JSON value.
+	var trailing interface{}
+	if err := dec.Decode(&trailing); err != io.EOF {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			apiErr := NewPayloadTooLargeError("request body exceeds maximum allowed size")

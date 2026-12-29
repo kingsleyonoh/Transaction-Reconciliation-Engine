@@ -244,20 +244,41 @@ func (ing *Ingester) IngestBatch(ctx context.Context, reqs []domain.IngestReques
 			}
 		} else {
 			// Concurrent race inserted some rows between FindByDedupKeys and InsertBatch.
-			persisted, _ := ing.repo.FindByDedupKeys(ctx, newKeys)
-			for i, item := range toInsertItems {
-				if persistedID, ok := persisted[item.key]; ok && persistedID != txs[i].ID {
-					results[item.reqIdx] = domain.IngestResult{
-						TransactionID: persistedID,
-						Status:        domain.IngestStatusDuplicate,
+			persisted, lookupErr := ing.repo.FindByDedupKeys(ctx, newKeys)
+			if lookupErr != nil {
+				ing.logger.Error().
+					Err(domain.NewInternalError("post-insert batch dedup DB lookup", lookupErr)).
+					Int("batch_size", len(toInsertItems)).
+					Int("inserted_count", insertedCount).
+					Msg("failed to reconcile post-insert batch dedup keys")
+				for _, item := range toInsertItems {
+					results[item.reqIdx] = domain.IngestResult{Status: domain.IngestStatusError}
+				}
+			} else {
+				for i, item := range toInsertItems {
+					persistedID, ok := persisted[item.key]
+					if !ok || persistedID == "" {
+						ing.logger.Error().
+							Str("key", item.key).
+							Str("source_id", item.req.SourceID).
+							Str("external_id", item.req.ExternalID).
+							Msg("transaction missing from DB after partial batch insert")
+						results[item.reqIdx] = domain.IngestResult{Status: domain.IngestStatusError}
+						continue
 					}
-					cacheToPopulate[item.key] = persistedID
-				} else {
-					results[item.reqIdx] = domain.IngestResult{
-						TransactionID: txs[i].ID,
-						Status:        domain.IngestStatusCreated,
+					if persistedID != txs[i].ID {
+						results[item.reqIdx] = domain.IngestResult{
+							TransactionID: persistedID,
+							Status:        domain.IngestStatusDuplicate,
+						}
+						cacheToPopulate[item.key] = persistedID
+					} else {
+						results[item.reqIdx] = domain.IngestResult{
+							TransactionID: persistedID,
+							Status:        domain.IngestStatusCreated,
+						}
+						cacheToPopulate[item.key] = persistedID
 					}
-					cacheToPopulate[item.key] = txs[i].ID
 				}
 			}
 		}
