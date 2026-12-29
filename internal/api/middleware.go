@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,19 @@ type contextKey string
 
 // ContextKeyRequestID is the context key for the request ID.
 const ContextKeyRequestID = contextKey("request_id")
+
+// maxRateLimiterBuckets bounds the in-memory rate limiter table to prevent memory DoS.
+const maxRateLimiterBuckets = 10000
+
+// SecurityHeaders adds baseline defensive HTTP headers to every response.
+func SecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
 
 // RequestID injects a UUID into the request context and sets the
 // X-Request-ID response header.
@@ -38,10 +53,15 @@ func GetRequestID(ctx context.Context) string {
 }
 
 // APIKeyAuth returns middleware that validates the X-API-Key header
-// using constant-time comparison against expectedKey.
+// using constant-time comparison against expectedKey. Fails closed if expectedKey is empty.
 func APIKeyAuth(expectedKey string) func(http.Handler) http.Handler {
+	trimmedExpected := strings.TrimSpace(expectedKey)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if trimmedExpected == "" {
+				RespondError(w, http.StatusUnauthorized, NewUnauthorizedError("invalid API key"))
+				return
+			}
 			key := r.Header.Get("X-API-Key")
 			if key == "" {
 				RespondError(w, http.StatusUnauthorized, NewUnauthorizedError("missing API key"))
@@ -100,14 +120,14 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
-// rateBucket tracks token-bucket state for a single key.
+// rateBucket tracks token-bucket state for a single client IP.
 type rateBucket struct {
 	tokens    int
 	lastReset time.Time
 }
 
 // RateLimiter returns middleware that enforces per-IP rate limiting using
-// an in-memory token bucket. maxPerMinute is the number of requests allowed
+// a bounded in-memory token bucket. maxPerMinute is the number of requests allowed
 // per minute per client IP.
 func RateLimiter(maxPerMinute int) func(http.Handler) http.Handler {
 	var mu sync.Mutex
@@ -124,15 +144,39 @@ func rateLimiterWithClock(
 	buckets map[string]*rateBucket,
 	now func() time.Time,
 ) func(http.Handler) http.Handler {
+	return rateLimiterWithConfig(maxPerMinute, maxRateLimiterBuckets, mu, buckets, now)
+}
+
+func rateLimiterWithConfig(
+	maxPerMinute int,
+	maxBuckets int,
+	mu *sync.Mutex,
+	buckets map[string]*rateBucket,
+	now func() time.Time,
+) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip := r.RemoteAddr
-			key := ip
+			if maxPerMinute <= 0 {
+				w.Header().Set("Retry-After", "60")
+				RespondError(w, http.StatusTooManyRequests, NewRateLimitedError("rate limit exceeded"))
+				return
+			}
+
+			key := extractClientIP(r.RemoteAddr)
 
 			mu.Lock()
-			b, ok := buckets[key]
 			t := now()
+			b, ok := buckets[key]
 			if !ok {
+				if len(buckets) >= maxBuckets {
+					evictExpiredBuckets(buckets, t)
+				}
+				if len(buckets) >= maxBuckets {
+					mu.Unlock()
+					w.Header().Set("Retry-After", "60")
+					RespondError(w, http.StatusTooManyRequests, NewRateLimitedError("rate limit exceeded"))
+					return
+				}
 				b = &rateBucket{tokens: maxPerMinute, lastReset: t}
 				buckets[key] = b
 			}
@@ -159,5 +203,23 @@ func rateLimiterWithClock(
 			mu.Unlock()
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// extractClientIP strips the ephemeral TCP port from RemoteAddr so clients cannot
+// bypass rate limits by opening new connections.
+func extractClientIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return remoteAddr
+}
+
+func evictExpiredBuckets(buckets map[string]*rateBucket, now time.Time) {
+	for k, b := range buckets {
+		if now.Sub(b.lastReset) >= time.Minute {
+			delete(buckets, k)
+		}
 	}
 }

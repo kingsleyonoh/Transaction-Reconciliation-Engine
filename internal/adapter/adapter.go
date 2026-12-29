@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/kingsleyonoh/transaction-reconciliation-engine/internal/domain"
@@ -12,6 +13,26 @@ import (
 // ErrNotSupported is returned when an adapter does not support a particular operation.
 // API adapters return this from ParseFile; file adapters return this from FetchTransactions.
 var ErrNotSupported = errors.New("operation not supported by this adapter")
+
+// ErrTooManyRecords is returned when a parsed file exceeds the caller's maximum record limit.
+var ErrTooManyRecords = errors.New("file exceeds maximum allowed transaction count")
+
+// BoundedFileParser is an optional interface implemented by file adapters that can stop
+// parsing early once the number of transactions exceeds maxRecords.
+type BoundedFileParser interface {
+	ParseFileWithLimit(ctx context.Context, data []byte, sourceID string, maxRecords int) (*FetchResult, error)
+}
+
+// newDefaultHTTPClient returns an HTTP client with bounded timeout and redirect rejection
+// so Authorization headers are never leaked across upstream HTTP redirects.
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // SourceAdapter is the contract all source-specific adapters must implement.
 // Each adapter transforms source-specific data into canonical IngestRequest(s).

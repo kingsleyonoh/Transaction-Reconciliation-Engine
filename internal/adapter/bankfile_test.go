@@ -467,3 +467,40 @@ func TestBankFileAdapter_ParseMT940_Latin1Encoding(t *testing.T) {
 		t.Errorf("Counterparty = %q, expected to contain 'M...ller' pattern", cp)
 	}
 }
+
+func TestBankFileAdapter_ParseFileWithLimit_MT940StopsEarly(t *testing.T) {
+	a := NewBankFileAdapter()
+	single := loadFixture(t, "sample_mt940_single.txt") // 3 transactions
+
+	if _, err := a.ParseFileWithLimit(context.Background(), single, "src", 2); !errors.Is(err, ErrTooManyRecords) {
+		t.Fatalf("expected ErrTooManyRecords for limit 2 on 3-tx MT940, got %v", err)
+	}
+	res, err := a.ParseFileWithLimit(context.Background(), single, "src", 3)
+	if err != nil {
+		t.Fatalf("expected success at exact limit 3, got %v", err)
+	}
+	if res.TotalRecords != 3 {
+		t.Fatalf("expected 3 records, got %d", res.TotalRecords)
+	}
+
+	multi := loadFixture(t, "sample_mt940_multi.txt") // 5 transactions across 3 blocks
+	if _, err := a.ParseFileWithLimit(context.Background(), multi, "src", 3); !errors.Is(err, ErrTooManyRecords) {
+		t.Fatalf("expected ErrTooManyRecords across blocks for limit 3 on 5-tx MT940, got %v", err)
+	}
+}
+
+func TestBankFileAdapter_ParseFileWithLimit_CAMT053StopsEarly(t *testing.T) {
+	a := NewBankFileAdapter()
+	data := loadFixture(t, "sample_camt053.xml") // 3 transactions
+
+	if _, err := a.ParseFileWithLimit(context.Background(), data, "src", 2); !errors.Is(err, ErrTooManyRecords) {
+		t.Fatalf("expected ErrTooManyRecords for limit 2 on 3-tx CAMT.053, got %v", err)
+	}
+	res, err := a.ParseFileWithLimit(context.Background(), data, "src", 3)
+	if err != nil {
+		t.Fatalf("expected success at exact limit 3, got %v", err)
+	}
+	if res.TotalRecords != 3 {
+		t.Fatalf("expected 3 records, got %d", res.TotalRecords)
+	}
+}

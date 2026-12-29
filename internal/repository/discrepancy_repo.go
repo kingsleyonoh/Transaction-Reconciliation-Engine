@@ -2,12 +2,19 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/kingsleyonoh/transaction-reconciliation-engine/internal/domain"
 )
+
+const discrepancyInsertChunkSize = 500 // 500 * 8 params = 4,000 << 65,535 PostgreSQL limit
+
+// ErrDiscrepancyNotFound is returned when an update targets a missing discrepancy ID.
+var ErrDiscrepancyNotFound = errors.New("discrepancy not found")
 
 // DiscrepancyFilters defines query parameters for listing discrepancies.
 type DiscrepancyFilters struct {
@@ -22,6 +29,7 @@ type DiscrepancyFilters struct {
 // DiscrepancyRepository defines data access operations for discrepancies.
 type DiscrepancyRepository interface {
 	Insert(ctx context.Context, d *domain.Discrepancy) error
+	InsertBatch(ctx context.Context, discs []domain.Discrepancy) error
 	UpdateStatus(ctx context.Context, id, status, resolvedBy, resolutionNote string) error
 	FindByFilters(ctx context.Context, filters DiscrepancyFilters) ([]domain.Discrepancy, error)
 	FindByTransactionAndRun(ctx context.Context, transactionID, runID string) (*domain.Discrepancy, error)
@@ -52,6 +60,53 @@ func (r *discrepancyRepo) Insert(ctx context.Context, d *domain.Discrepancy) err
 	return nil
 }
 
+func (r *discrepancyRepo) InsertBatch(ctx context.Context, discs []domain.Discrepancy) error {
+	if len(discs) == 0 {
+		return nil
+	}
+
+	dbTx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("starting discrepancy batch insert: %w", err)
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	for start := 0; start < len(discs); start += discrepancyInsertChunkSize {
+		end := start + discrepancyInsertChunkSize
+		if end > len(discs) {
+			end = len(discs)
+		}
+		chunk := discs[start:end]
+
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO discrepancies (id, transaction_id, discrepancy_type, expected_value,
+			actual_value, severity, status, run_id) VALUES `)
+
+		args := make([]interface{}, 0, len(chunk)*8)
+		for i, d := range chunk {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			base := i*8 + 1
+			fmt.Fprintf(&sb, "($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d)",
+				base, base+1, base+2, base+3, base+4, base+5, base+6, base+7)
+			args = append(args,
+				d.ID, d.TransactionID, d.DiscrepancyType, d.ExpectedValue,
+				d.ActualValue, d.Severity, d.Status, d.RunID,
+			)
+		}
+
+		if _, err := dbTx.ExecContext(ctx, sb.String(), args...); err != nil {
+			return fmt.Errorf("batch inserting discrepancies: %w", err)
+		}
+	}
+
+	if err := dbTx.Commit(); err != nil {
+		return fmt.Errorf("committing discrepancy batch insert: %w", err)
+	}
+	return nil
+}
+
 func (r *discrepancyRepo) UpdateStatus(ctx context.Context, id, status, resolvedBy, resolutionNote string) error {
 	query := `
 		UPDATE discrepancies
@@ -68,7 +123,7 @@ func (r *discrepancyRepo) UpdateStatus(ctx context.Context, id, status, resolved
 		return fmt.Errorf("checking rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("discrepancy %s not found", id)
+		return fmt.Errorf("%w: discrepancy %s not found", ErrDiscrepancyNotFound, id)
 	}
 
 	return nil

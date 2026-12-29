@@ -12,6 +12,11 @@ import (
 	"github.com/kingsleyonoh/transaction-reconciliation-engine/internal/domain"
 )
 
+const (
+	maxAdapterResponseBytes int64 = 10 << 20 // 10 MiB cap per upstream HTTP response
+	maxStripePages          int   = 1000     // pagination loop safety cap
+)
+
 // StripeAdapter implements SourceAdapter for Stripe Balance Transactions.
 // It pulls transactions via GET /v1/balance_transactions with cursor-based pagination.
 type StripeAdapter struct {
@@ -19,13 +24,14 @@ type StripeAdapter struct {
 	baseURL    string
 	httpClient *http.Client
 	maxRetries int
+	maxPages   int
 }
 
 // NewStripeAdapter creates a new StripeAdapter.
-// If httpClient is nil, a default client with 30s timeout is used.
+// If httpClient is nil, a default client with 30s timeout and redirect refusal is used.
 func NewStripeAdapter(apiKey, baseURL string, httpClient *http.Client) *StripeAdapter {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = newDefaultHTTPClient()
 	}
 	if baseURL == "" {
 		baseURL = "https://api.stripe.com"
@@ -35,6 +41,7 @@ func NewStripeAdapter(apiKey, baseURL string, httpClient *http.Client) *StripeAd
 		baseURL:    baseURL,
 		httpClient: httpClient,
 		maxRetries: 5,
+		maxPages:   maxStripePages,
 	}
 }
 
@@ -53,10 +60,15 @@ func (a *StripeAdapter) FetchTransactions(ctx context.Context, req FetchRequest)
 		return nil, fmt.Errorf("stripe: invalid request: %w", err)
 	}
 
+	maxPages := a.maxPages
+	if maxPages <= 0 {
+		maxPages = maxStripePages
+	}
+
 	var allTxns []domain.IngestRequest
 	var cursor string
 
-	for {
+	for page := 0; page < maxPages; page++ {
 		resp, err := a.fetchPage(ctx, req, cursor)
 		if err != nil {
 			return nil, err
@@ -67,17 +79,24 @@ func (a *StripeAdapter) FetchTransactions(ctx context.Context, req FetchRequest)
 		}
 
 		if !resp.HasMore || len(resp.Data) == 0 {
-			break
+			return &FetchResult{
+				Transactions: allTxns,
+				TotalRecords: len(allTxns),
+			}, nil
 		}
 
-		// Set cursor to last transaction ID for next page.
-		cursor = resp.Data[len(resp.Data)-1].ID
+		// Set cursor to last transaction ID for next page; guard against repeating cursor.
+		nextCursor := resp.Data[len(resp.Data)-1].ID
+		if nextCursor == "" || nextCursor == cursor {
+			return &FetchResult{
+				Transactions: allTxns,
+				TotalRecords: len(allTxns),
+			}, nil
+		}
+		cursor = nextCursor
 	}
 
-	return &FetchResult{
-		Transactions: allTxns,
-		TotalRecords: len(allTxns),
-	}, nil
+	return nil, fmt.Errorf("stripe: pagination cap (%d pages) reached with more records remaining", maxPages)
 }
 
 // fetchPage makes a single API call to Stripe and handles retries for transient errors.
@@ -93,18 +112,23 @@ func (a *StripeAdapter) fetchPage(ctx context.Context, req FetchRequest, cursor 
 
 		resp, err := a.httpClient.Do(httpReq)
 		if err != nil {
-			// Network error — retry with backoff.
+			// Network error — retry with context-aware backoff.
 			if attempt < a.maxRetries {
-				a.backoff(attempt)
+				if bErr := a.backoff(ctx, attempt); bErr != nil {
+					return nil, fmt.Errorf("stripe: request cancelled during retry: %w", bErr)
+				}
 				continue
 			}
-			return nil, fmt.Errorf("stripe: request failed after %d retries: %w", a.maxRetries, err)
+			return nil, fmt.Errorf("stripe: request failed after %d retries: %s", a.maxRetries, domain.SanitizeAndTruncate(err.Error(), 256))
 		}
 
-		body, readErr := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("stripe: failed to read response body: %w", readErr)
+		}
+		if int64(len(body)) > maxAdapterResponseBytes {
+			return nil, fmt.Errorf("stripe: response body exceeded maximum allowed size (%d bytes)", maxAdapterResponseBytes)
 		}
 
 		switch {
@@ -115,32 +139,40 @@ func (a *StripeAdapter) fetchPage(ctx context.Context, req FetchRequest, cursor 
 			}
 			return &listResp, nil
 
+		case resp.StatusCode >= 300 && resp.StatusCode < 400:
+			// Never follow redirects to avoid leaking Authorization headers.
+			return nil, fmt.Errorf("stripe: redirect (%d) refused", resp.StatusCode)
+
 		case resp.StatusCode == http.StatusUnauthorized:
 			// 401 — never retry, halt immediately.
 			var errResp stripeErrorResponse
 			if err := json.Unmarshal(body, &errResp); err == nil && errResp.Error.Message != "" {
-				return nil, fmt.Errorf("stripe: authentication failed (401): %s", errResp.Error.Message)
+				return nil, fmt.Errorf("stripe: authentication failed (401): %s", domain.SanitizeAndTruncate(errResp.Error.Message, 256))
 			}
 			return nil, fmt.Errorf("stripe: authentication failed (401)")
 
 		case resp.StatusCode == http.StatusTooManyRequests:
-			// 429 — retry with exponential backoff.
+			// 429 — retry with context-aware exponential backoff.
 			if attempt < a.maxRetries {
-				a.backoff(attempt)
+				if bErr := a.backoff(ctx, attempt); bErr != nil {
+					return nil, fmt.Errorf("stripe: rate-limit retry cancelled: %w", bErr)
+				}
 				continue
 			}
 			return nil, fmt.Errorf("stripe: rate limited (429) after %d retries", a.maxRetries)
 
 		case resp.StatusCode >= 500:
-			// 5xx — retry with backoff.
+			// 5xx — retry with context-aware backoff.
 			if attempt < a.maxRetries {
-				a.backoff(attempt)
+				if bErr := a.backoff(ctx, attempt); bErr != nil {
+					return nil, fmt.Errorf("stripe: server-error retry cancelled: %w", bErr)
+				}
 				continue
 			}
 			return nil, fmt.Errorf("stripe: server error (%d) after %d retries", resp.StatusCode, a.maxRetries)
 
 		default:
-			return nil, fmt.Errorf("stripe: unexpected status %d: %s", resp.StatusCode, string(body))
+			return nil, fmt.Errorf("stripe: unexpected status %d: %s", resp.StatusCode, domain.SanitizeAndTruncate(string(body), 256))
 		}
 	}
 
@@ -158,10 +190,17 @@ func (a *StripeAdapter) buildURL(req FetchRequest, cursor string) string {
 	return url
 }
 
-// backoff sleeps for exponential backoff duration: 1s, 2s, 4s, 8s, 16s.
-func (a *StripeAdapter) backoff(attempt int) {
+// backoff waits for exponential backoff duration (1s, 2s, 4s, 8s, 16s) or context cancellation.
+func (a *StripeAdapter) backoff(ctx context.Context, attempt int) error {
 	duration := time.Duration(1<<uint(attempt)) * time.Second
-	time.Sleep(duration)
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // mapTransaction converts a Stripe balance transaction to a canonical IngestRequest.

@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -35,8 +34,8 @@ type RunFinder interface {
 func ReconcileHandler(runner ReconcileRunner) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req domain.ReconcileRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			RespondError(w, http.StatusBadRequest, NewValidationError("invalid JSON body", nil))
+		if status, apiErr := decodeJSONBody(w, r, maxSingleJSONBodyBytes, &req); apiErr != nil {
+			RespondError(w, status, *apiErr)
 			return
 		}
 
@@ -44,15 +43,19 @@ func ReconcileHandler(runner ReconcileRunner) http.HandlerFunc {
 			RespondError(w, http.StatusBadRequest, NewValidationError("date_from and date_to are required", nil))
 			return
 		}
+		if req.DateFrom.After(req.DateTo) {
+			RespondError(w, http.StatusBadRequest, NewValidationError("date_from must not be after date_to", nil))
+			return
+		}
 
 		result, err := runner.Reconcile(r.Context(), req)
 		if err != nil {
 			// Check for lock contention
-			if errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, domain.ErrReconciliationLocked) || errors.Is(err, context.DeadlineExceeded) {
 				RespondError(w, http.StatusConflict, NewReconciliationLockedError("reconciliation already in progress"))
 				return
 			}
-			RespondError(w, http.StatusInternalServerError, NewInternalError(err.Error()))
+			RespondError(w, http.StatusInternalServerError, NewInternalError("failed to complete reconciliation"))
 			return
 		}
 
@@ -75,7 +78,7 @@ func GetRunHandler(finder RunFinder) http.HandlerFunc {
 				RespondError(w, http.StatusNotFound, NewNotFoundError("reconciliation run not found"))
 				return
 			}
-			RespondError(w, http.StatusInternalServerError, NewInternalError(err.Error()))
+			RespondError(w, http.StatusInternalServerError, NewInternalError("failed to retrieve reconciliation run"))
 			return
 		}
 
@@ -91,7 +94,7 @@ func ListRunsHandler(finder RunFinder) http.HandlerFunc {
 
 		runs, err := finder.List(r.Context(), perPage, offset)
 		if err != nil {
-			RespondError(w, http.StatusInternalServerError, NewInternalError(err.Error()))
+			RespondError(w, http.StatusInternalServerError, NewInternalError("failed to list reconciliation runs"))
 			return
 		}
 

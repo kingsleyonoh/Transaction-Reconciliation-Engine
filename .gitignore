@@ -7,9 +7,17 @@ docs/progress.md
 docs/*PRD*.md
 docs/*prd*.md
 
-# Environment files
+# Environment & secret files
 .env
-.env.local
+.env*
+!.env.example
+**/credentials.json
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.secret
+*.secrets
 
 # Go build artifacts
 /recon

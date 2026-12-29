@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,7 +16,11 @@ type Config struct {
 	LogLevel string
 
 	// Database
-	DatabaseURL string
+	DatabaseURL       string
+	DBMaxOpenConns    int
+	DBMaxIdleConns    int
+	DBConnMaxLifetime time.Duration
+	DBConnMaxIdleTime time.Duration
 
 	// Redis
 	RedisURL string
@@ -54,8 +59,12 @@ func Load() (*Config, error) {
 		APIKey:   getEnvRequired("API_KEY"),
 		LogLevel: getEnvDefault("LOG_LEVEL", "info"),
 
-		DatabaseURL: getEnvRequired("DATABASE_URL"),
-		RedisURL:    getEnvDefault("REDIS_URL", "redis://localhost:6379/0"),
+		DatabaseURL:       getEnvRequired("DATABASE_URL"),
+		DBMaxOpenConns:    getEnvInt("DB_MAX_OPEN_CONNS", 25),
+		DBMaxIdleConns:    getEnvInt("DB_MAX_IDLE_CONNS", 5),
+		DBConnMaxLifetime: getEnvDuration("DB_CONN_MAX_LIFETIME", 5*time.Minute),
+		DBConnMaxIdleTime: getEnvDuration("DB_CONN_MAX_IDLE_TIME", 2*time.Minute),
+		RedisURL:          getEnvDefault("REDIS_URL", "redis://localhost:6379/0"),
 
 		StripeSecretKey:  os.Getenv("STRIPE_SECRET_KEY"),
 		StripeSyncInterval: getEnvDuration("STRIPE_SYNC_INTERVAL", 6*time.Hour),
@@ -89,17 +98,39 @@ func (c *Config) validate() error {
 	if c.Port < 1 || c.Port > 65535 {
 		return fmt.Errorf("PORT must be between 1 and 65535, got %d", c.Port)
 	}
-	if c.DatabaseURL == "" {
+	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return fmt.Errorf("DATABASE_URL is required")
 	}
-	if c.APIKey == "" {
+	if strings.TrimSpace(c.APIKey) == "" {
 		return fmt.Errorf("API_KEY is required")
+	}
+	if c.DBMaxOpenConns < 1 || c.DBMaxOpenConns > 100 {
+		return fmt.Errorf("DB_MAX_OPEN_CONNS must be between 1 and 100, got %d", c.DBMaxOpenConns)
+	}
+	if c.DBMaxIdleConns < 0 || c.DBMaxIdleConns > c.DBMaxOpenConns {
+		return fmt.Errorf("DB_MAX_IDLE_CONNS must be between 0 and DB_MAX_OPEN_CONNS (%d), got %d", c.DBMaxOpenConns, c.DBMaxIdleConns)
+	}
+	if c.DBConnMaxLifetime <= 0 {
+		return fmt.Errorf("DB_CONN_MAX_LIFETIME must be positive, got %v", c.DBConnMaxLifetime)
+	}
+	if c.DBConnMaxIdleTime <= 0 {
+		return fmt.Errorf("DB_CONN_MAX_IDLE_TIME must be positive, got %v", c.DBConnMaxIdleTime)
 	}
 	if c.FuzzyAmountTolerance < 0 || c.FuzzyAmountTolerance > 1 {
 		return fmt.Errorf("FUZZY_AMOUNT_TOLERANCE must be between 0 and 1, got %f", c.FuzzyAmountTolerance)
 	}
+	if c.FuzzyDateToleranceDays < 0 {
+		return fmt.Errorf("FUZZY_DATE_TOLERANCE_DAYS must be non-negative, got %d", c.FuzzyDateToleranceDays)
+	}
 	if c.MinConfidenceThreshold < 0 || c.MinConfidenceThreshold > 1 {
 		return fmt.Errorf("MIN_CONFIDENCE_THRESHOLD must be between 0 and 1, got %f", c.MinConfidenceThreshold)
+	}
+	if c.HighSeverityThresholdCents <= 0 {
+		return fmt.Errorf("HIGH_SEVERITY_THRESHOLD_CENTS must be positive, got %d", c.HighSeverityThresholdCents)
+	}
+	if c.CriticalSeverityThresholdCents < c.HighSeverityThresholdCents {
+		return fmt.Errorf("CRITICAL_SEVERITY_THRESHOLD_CENTS (%d) must be >= HIGH_SEVERITY_THRESHOLD_CENTS (%d)",
+			c.CriticalSeverityThresholdCents, c.HighSeverityThresholdCents)
 	}
 	return nil
 }

@@ -10,7 +10,8 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"PORT", "API_KEY", "LOG_LEVEL",
-		"DATABASE_URL", "REDIS_URL",
+		"DATABASE_URL", "DB_MAX_OPEN_CONNS", "DB_MAX_IDLE_CONNS", "DB_CONN_MAX_LIFETIME", "DB_CONN_MAX_IDLE_TIME",
+		"REDIS_URL",
 		"STRIPE_SECRET_KEY", "STRIPE_SYNC_INTERVAL",
 		"PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "PAYPAL_BASE_URL", "PAYPAL_SYNC_INTERVAL",
 		"USE_FIXTURES",
@@ -223,5 +224,42 @@ func TestLoad_UseFixturesTrue(t *testing.T) {
 
 	if !cfg.UseFixtures {
 		t.Error("expected UseFixtures=true, got false")
+	}
+}
+
+func TestLoad_WhitespaceAPIKey_FailsClosed(t *testing.T) {
+	clearEnv(t)
+	setRequiredEnv(t)
+	t.Setenv("API_KEY", "   \t  ")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for whitespace-only API_KEY, got nil")
+	}
+}
+
+func TestLoad_InvalidDBPoolBounds_ReturnsError(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+	}{
+		{"max_open_zero", map[string]string{"DB_MAX_OPEN_CONNS": "0"}},
+		{"max_open_too_high", map[string]string{"DB_MAX_OPEN_CONNS": "500"}},
+		{"max_idle_exceeds_open", map[string]string{"DB_MAX_OPEN_CONNS": "10", "DB_MAX_IDLE_CONNS": "20"}},
+		{"negative_lifetime", map[string]string{"DB_CONN_MAX_LIFETIME": "-5s"}},
+		{"negative_idle_time", map[string]string{"DB_CONN_MAX_IDLE_TIME": "-1s"}},
+		{"critical_below_high", map[string]string{"HIGH_SEVERITY_THRESHOLD_CENTS": "5000", "CRITICAL_SEVERITY_THRESHOLD_CENTS": "1000"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			setRequiredEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
 	}
 }
