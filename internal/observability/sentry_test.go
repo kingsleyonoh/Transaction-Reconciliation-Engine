@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/getsentry/sentry-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -41,4 +42,29 @@ func TestRecoveryMiddleware_CatchesPanic(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 	})
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+}
+
+func TestScrubSentryEvent_RedactsHeadersAndSecrets(t *testing.T) {
+	ev := &sentry.Event{
+		Message: "failed postgres://recon:TopSecret99@db:5432/recon",
+		Exception: []sentry.Exception{
+			{Value: "Bearer super_secret_token_abc"},
+		},
+		Request: &sentry.Request{
+			Headers: map[string]string{
+				"X-API-Key":     "prod-api-key-999",
+				"Authorization": "Bearer super_secret_token_abc",
+				"Content-Type":  "application/json",
+			},
+			Cookies: "session=abc123",
+		},
+	}
+
+	got := scrubSentryEvent(ev, nil)
+	assert.NotContains(t, got.Message, "TopSecret99")
+	assert.NotContains(t, got.Exception[0].Value, "super_secret_token_abc")
+	assert.Equal(t, "[REDACTED]", got.Request.Headers["X-API-Key"])
+	assert.Equal(t, "[REDACTED]", got.Request.Headers["Authorization"])
+	assert.Equal(t, "application/json", got.Request.Headers["Content-Type"])
+	assert.Empty(t, got.Request.Cookies)
 }

@@ -1,6 +1,12 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrReconciliationLocked is returned when another reconciliation run holds the lock.
+var ErrReconciliationLocked = errors.New("reconciliation already in progress")
 
 // ReconciliationRun represents a single reconciliation execution.
 type ReconciliationRun struct {

@@ -36,6 +36,7 @@ func NewRouter(deps Deps) chi.Router {
 	logger := deps.Logger
 
 	// --- Global middleware (applied to every request) ---
+	r.Use(SecurityHeaders)
 	r.Use(RequestID)
 	r.Use(observability.RequestLoggerMiddleware(logger))
 	r.Use(middleware.Recoverer)

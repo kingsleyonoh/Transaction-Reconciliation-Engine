@@ -2,6 +2,7 @@ package lock
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -9,12 +10,24 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// testRedisClient returns a *redis.Client pointing to a local test Redis.
+// testRedisClient returns a *redis.Client pointing to REDIS_URL (if set) or local Redis.
 // If the connection fails, the test is skipped.
 func testRedisClient(t *testing.T) *redis.Client {
 	t.Helper()
-	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", DB: 15})
+	var opts *redis.Options
+	if rawURL := os.Getenv("REDIS_URL"); rawURL != "" {
+		parsed, err := redis.ParseURL(rawURL)
+		if err != nil {
+			t.Fatalf("parsing REDIS_URL: %v", err)
+		}
+		parsed.DB = 15
+		opts = parsed
+	} else {
+		opts = &redis.Options{Addr: "localhost:6379", DB: 15}
+	}
+	client := redis.NewClient(opts)
 	if err := client.Ping(context.Background()).Err(); err != nil {
+		_ = client.Close()
 		t.Skipf("skipping redis lock tests — no local Redis: %v", err)
 	}
 	t.Cleanup(func() { client.FlushDB(context.Background()); client.Close() })

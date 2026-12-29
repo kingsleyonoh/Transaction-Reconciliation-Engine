@@ -84,8 +84,10 @@ func runServe() {
 	}
 	defer observability.Flush()
 
-	// Connect database
-	db, err := repository.NewPostgresPool(cfg.DatabaseURL)
+	// Connect database with configured pool bounds
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	db, err := repository.NewPostgresPoolWithConfig(dbCtx, cfg.DatabaseURL, poolConfigFrom(cfg))
+	dbCancel()
 	if err != nil {
 		logger.Fatal().Err(err).Msg("failed to connect to database")
 	}
@@ -175,13 +177,15 @@ func runServe() {
 	}
 	router := api.NewRouter(deps)
 
-	// HTTP server with graceful shutdown
+	// HTTP server with graceful shutdown and Slowloris/header bounds
 	srv := &http.Server{
-		Addr:         fmt.Sprintf(":%d", cfg.Port),
-		Handler:      router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	// Graceful shutdown
@@ -282,7 +286,14 @@ func runUpload() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
-	db, err := repository.NewPostgresPool(cfg.DatabaseURL)
+	const maxCLIUploadBytes int64 = 50 << 20 // 50 MiB cap for CLI bank file uploads
+	if info.Size() > maxCLIUploadBytes {
+		log.Fatalf("file exceeds maximum allowed size of %d bytes", maxCLIUploadBytes)
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	db, err := repository.NewPostgresPoolWithConfig(dbCtx, cfg.DatabaseURL, poolConfigFrom(cfg))
+	dbCancel()
 	if err != nil {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
@@ -293,16 +304,19 @@ func runUpload() {
 	txRepo := repository.NewTransactionRepo(db)
 	ingester := engine.NewIngester(txRepo, nil, logger)
 
-	// Read entire file
+	// Read bounded file
 	file, err := os.Open(filePath)
 	if err != nil {
 		log.Fatalf("failed to open file: %v", err)
 	}
 	defer file.Close()
 
-	data, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.LimitReader(file, maxCLIUploadBytes+1))
 	if err != nil {
 		log.Fatalf("failed to read file: %v", err)
+	}
+	if int64(len(data)) > maxCLIUploadBytes {
+		log.Fatalf("file exceeds maximum allowed size of %d bytes", maxCLIUploadBytes)
 	}
 
 	// Parse with BankFileAdapter
@@ -313,15 +327,11 @@ func runUpload() {
 		log.Fatalf("failed to parse file: %v", err)
 	}
 
-	// Ingest transactions
+	// Ingest transactions in bulk
 	inserted := 0
-	for _, tx := range result.Transactions {
-		res, err := ingester.Ingest(ctx, tx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: ingestion error: %v\n", err)
-			continue
-		}
-		if res.Status == "inserted" {
+	ingestResults := ingester.IngestBatch(ctx, result.Transactions)
+	for _, res := range ingestResults {
+		if res.Status == domain.IngestStatusCreated {
 			inserted++
 		}
 	}
@@ -501,6 +511,16 @@ func runDiscrepancies() {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+// poolConfigFrom maps application config into repository DB pool settings.
+func poolConfigFrom(cfg *config.Config) repository.DBPoolConfig {
+	return repository.DBPoolConfig{
+		MaxOpenConns:    cfg.DBMaxOpenConns,
+		MaxIdleConns:    cfg.DBMaxIdleConns,
+		ConnMaxLifetime: cfg.DBConnMaxLifetime,
+		ConnMaxIdleTime: cfg.DBConnMaxIdleTime,
+	}
+}
 
 // buildMatchRules creates the standard set of matching rules from config.
 func buildMatchRules(cfg *config.Config) []engine.MatchRule {

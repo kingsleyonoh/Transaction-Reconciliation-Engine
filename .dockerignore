@@ -12,9 +12,20 @@ docs/
 *.md
 LICENSE
 
-# Environment (injected at runtime)
+# Environment & secret files (injected at runtime only)
 .env
-.env.*
+.env*
+**/credentials.json
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.secret
+*.secrets
+
+# Tests & fixtures (not needed in production binary build)
+*_test.go
+tests/
 
 # IDE & OS
 .vscode
@@ -28,3 +39,5 @@ dist
 build
 tmp
 coverage
+*.out
+*.test

@@ -52,14 +52,29 @@ func NewGenerator(runs RunQuerier, discs DiscrepancyQuerier) *Generator {
 
 // GenerateSettlement produces a settlement report for the given date range.
 func (g *Generator) GenerateSettlement(ctx context.Context, req domain.ReportRequest) (domain.Report, error) {
-	from, to, err := parseDateRange(req.DateFrom, req.DateTo)
+	rpt, _, err := g.generateWithDiscrepancies(ctx, req)
+	return rpt, err
+}
+
+// GenerateDiscrepancy produces a discrepancy report for the given date range.
+func (g *Generator) GenerateDiscrepancy(ctx context.Context, req domain.ReportRequest) (domain.Report, error) {
+	rpt, discs, err := g.generateWithDiscrepancies(ctx, req)
 	if err != nil {
 		return domain.Report{}, err
+	}
+	rpt.DiscrepancyList = discs
+	return rpt, nil
+}
+
+func (g *Generator) generateWithDiscrepancies(ctx context.Context, req domain.ReportRequest) (domain.Report, []domain.Discrepancy, error) {
+	from, to, err := parseDateRange(req.DateFrom, req.DateTo)
+	if err != nil {
+		return domain.Report{}, nil, err
 	}
 
 	runs, err := g.runs.FindByDateRange(ctx, from, to)
 	if err != nil {
-		return domain.Report{}, err
+		return domain.Report{}, nil, err
 	}
 
 	// Aggregate run stats
@@ -76,10 +91,10 @@ func (g *Generator) GenerateSettlement(ctx context.Context, req domain.ReportReq
 		matchRate = float64(totalMatched) / float64(total)
 	}
 
-	// Discrepancy value and aging
+	// Discrepancy value and aging (single query shared by both report types)
 	discs, err := g.discs.FindByDateRange(ctx, from, to)
 	if err != nil {
-		return domain.Report{}, err
+		return domain.Report{}, nil, err
 	}
 
 	var totalDiscValue int64
@@ -109,25 +124,7 @@ func (g *Generator) GenerateSettlement(ctx context.Context, req domain.ReportReq
 		AgingSummary: aging,
 	}
 
-	return report, nil
-}
-
-// GenerateDiscrepancy produces a discrepancy report for the given date range.
-func (g *Generator) GenerateDiscrepancy(ctx context.Context, req domain.ReportRequest) (domain.Report, error) {
-	report, err := g.GenerateSettlement(ctx, req)
-	if err != nil {
-		return domain.Report{}, err
-	}
-
-	from, to, _ := parseDateRange(req.DateFrom, req.DateTo)
-	discs, err := g.discs.FindByDateRange(ctx, from, to)
-	if err != nil {
-		return domain.Report{}, err
-	}
-
-	report.DiscrepancyList = discs
-
-	return report, nil
+	return report, discs, nil
 }
 
 // ---------------------------------------------------------------------------

@@ -23,11 +23,13 @@ func (m *mockRunQuerier) FindByDateRange(_ context.Context, _, _ time.Time) ([]d
 }
 
 type mockDiscQuerier struct {
-	discs []domain.Discrepancy
-	err   error
+	discs           []domain.Discrepancy
+	err             error
+	findByDateCalls int
 }
 
 func (m *mockDiscQuerier) FindByDateRange(_ context.Context, _, _ time.Time) ([]domain.Discrepancy, error) {
+	m.findByDateCalls++
 	return m.discs, m.err
 }
 
@@ -150,4 +152,20 @@ func TestGenerateDiscrepancy_IncludesDiscrepancyList(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, report.DiscrepancyList, 2)
 	assert.Equal(t, "d1", report.DiscrepancyList[0].ID)
+}
+
+func TestGenerateDiscrepancy_SingleDiscrepancyQuery(t *testing.T) {
+	dq := &mockDiscQuerier{
+		discs: []domain.Discrepancy{
+			{ID: "d1", Status: domain.StatusOpen, CreatedAt: time.Now()},
+		},
+	}
+	gen := NewGenerator(&mockRunQuerier{runs: nil}, dq)
+
+	_, err := gen.GenerateDiscrepancy(context.Background(), domain.ReportRequest{
+		DateFrom: "2024-01-01",
+		DateTo:   "2024-12-31",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, dq.findByDateCalls, "GenerateDiscrepancy must query discrepancies once, not twice")
 }

@@ -2,7 +2,7 @@ package api
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -16,6 +16,11 @@ import (
 // TransactionIngester is satisfied by *engine.Ingester.
 type TransactionIngester interface {
 	Ingest(ctx context.Context, req domain.IngestRequest) (domain.IngestResult, error)
+}
+
+// BatchTransactionIngester is an optional bulk-ingestion interface satisfied by *engine.Ingester.
+type BatchTransactionIngester interface {
+	IngestBatch(ctx context.Context, reqs []domain.IngestRequest) []domain.IngestResult
 }
 
 // TransactionBatchInserter is satisfied by repository.TransactionRepository.
@@ -49,15 +54,18 @@ type batchIngestResponse struct {
 func IngestHandler(ingester TransactionIngester) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req domain.IngestRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			RespondError(w, http.StatusBadRequest, NewValidationError("invalid JSON body", nil))
+		if status, apiErr := decodeJSONBody(w, r, maxSingleJSONBodyBytes, &req); apiErr != nil {
+			RespondError(w, status, *apiErr)
 			return
 		}
 
 		result, err := ingester.Ingest(r.Context(), req)
 		if err != nil {
-			// Validation errors from the engine
-			RespondError(w, http.StatusUnprocessableEntity, NewValidationError(err.Error(), nil))
+			if errors.Is(err, domain.ErrInternal) {
+				RespondError(w, http.StatusInternalServerError, NewInternalError("failed to ingest transaction"))
+				return
+			}
+			RespondError(w, http.StatusUnprocessableEntity, NewValidationError(domain.RedactSecrets(err.Error()), nil))
 			return
 		}
 
@@ -73,8 +81,8 @@ func IngestHandler(ingester TransactionIngester) http.HandlerFunc {
 func BatchIngestHandler(ingester TransactionIngester) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req batchIngestRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			RespondError(w, http.StatusBadRequest, NewValidationError("invalid JSON body", nil))
+		if status, apiErr := decodeJSONBody(w, r, maxBatchJSONBodyBytes, &req); apiErr != nil {
+			RespondError(w, status, *apiErr)
 			return
 		}
 
@@ -93,6 +101,16 @@ func BatchIngestHandler(ingester TransactionIngester) http.HandlerFunc {
 		}
 
 		ctx := r.Context()
+		if batchIngester, ok := ingester.(BatchTransactionIngester); ok {
+			results := batchIngester.IngestBatch(ctx, req.Transactions)
+			for _, result := range results {
+				tallyIngestResult(&resp, result)
+				resp.Results = append(resp.Results, result)
+			}
+			RespondJSON(w, http.StatusOK, resp)
+			return
+		}
+
 		for _, txReq := range req.Transactions {
 			result, err := ingester.Ingest(ctx, txReq)
 			if err != nil {
@@ -100,18 +118,22 @@ func BatchIngestHandler(ingester TransactionIngester) http.HandlerFunc {
 				resp.Results = append(resp.Results, domain.IngestResult{Status: domain.IngestStatusError})
 				continue
 			}
-			switch result.Status {
-			case domain.IngestStatusCreated:
-				resp.Created++
-			case domain.IngestStatusDuplicate:
-				resp.Skipped++
-			default:
-				resp.Errors++
-			}
+			tallyIngestResult(&resp, result)
 			resp.Results = append(resp.Results, result)
 		}
 
 		RespondJSON(w, http.StatusOK, resp)
+	}
+}
+
+func tallyIngestResult(resp *batchIngestResponse, result domain.IngestResult) {
+	switch result.Status {
+	case domain.IngestStatusCreated:
+		resp.Created++
+	case domain.IngestStatusDuplicate:
+		resp.Skipped++
+	default:
+		resp.Errors++
 	}
 }
 

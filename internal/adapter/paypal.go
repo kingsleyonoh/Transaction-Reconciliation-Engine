@@ -16,6 +16,8 @@ import (
 	"github.com/kingsleyonoh/transaction-reconciliation-engine/internal/domain"
 )
 
+const maxPayPalPages = 1000 // pagination loop safety cap
+
 // PayPalAdapter implements SourceAdapter for PayPal Transaction Search.
 // It pulls transactions via GET /v1/reporting/transactions with OAuth 2.0 authentication.
 type PayPalAdapter struct {
@@ -93,7 +95,7 @@ func (a *PayPalAdapter) fetchWindow(ctx context.Context, sourceID string, start,
 	var allTxns []domain.IngestRequest
 	page := 1
 
-	for {
+	for page <= maxPayPalPages {
 		resp, err := a.fetchPage(ctx, start, end, page)
 		if err != nil {
 			return nil, err
@@ -134,18 +136,23 @@ func (a *PayPalAdapter) fetchPage(ctx context.Context, start, end time.Time, pag
 
 		resp, err := a.httpClient.Do(httpReq)
 		if err != nil {
-			// Network error — retry with backoff.
+			// Network error — retry with context-aware backoff.
 			if attempt < a.maxRetries {
-				a.backoff(attempt)
+				if bErr := a.backoff(ctx, attempt); bErr != nil {
+					return nil, fmt.Errorf("paypal: request cancelled during retry: %w", bErr)
+				}
 				continue
 			}
-			return nil, fmt.Errorf("paypal: request failed after %d retries: %w", a.maxRetries, err)
+			return nil, fmt.Errorf("paypal: request failed after %d retries: %s", a.maxRetries, domain.SanitizeAndTruncate(err.Error(), 256))
 		}
 
-		body, readErr := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("paypal: failed to read response body: %w", readErr)
+		}
+		if int64(len(body)) > maxAdapterResponseBytes {
+			return nil, fmt.Errorf("paypal: response body exceeded maximum allowed size (%d bytes)", maxAdapterResponseBytes)
 		}
 
 		switch {
@@ -169,23 +176,27 @@ func (a *PayPalAdapter) fetchPage(ctx context.Context, start, end time.Time, pag
 			return nil, fmt.Errorf("paypal: authentication failed (401) after token refresh")
 
 		case resp.StatusCode == http.StatusTooManyRequests:
-			// 429 — retry with exponential backoff.
+			// 429 — retry with context-aware exponential backoff.
 			if attempt < a.maxRetries {
-				a.backoff(attempt)
+				if bErr := a.backoff(ctx, attempt); bErr != nil {
+					return nil, fmt.Errorf("paypal: rate-limit retry cancelled: %w", bErr)
+				}
 				continue
 			}
 			return nil, fmt.Errorf("paypal: rate limited (429) after %d retries", a.maxRetries)
 
 		case resp.StatusCode >= 500:
-			// 5xx — retry with backoff.
+			// 5xx — retry with context-aware backoff.
 			if attempt < a.maxRetries {
-				a.backoff(attempt)
+				if bErr := a.backoff(ctx, attempt); bErr != nil {
+					return nil, fmt.Errorf("paypal: server-error retry cancelled: %w", bErr)
+				}
 				continue
 			}
 			return nil, fmt.Errorf("paypal: server error (%d) after %d retries", resp.StatusCode, a.maxRetries)
 
 		default:
-			return nil, fmt.Errorf("paypal: unexpected status %d: %s", resp.StatusCode, string(body))
+			return nil, fmt.Errorf("paypal: unexpected status %d: %s", resp.StatusCode, domain.SanitizeAndTruncate(string(body), 256))
 		}
 	}
 
@@ -221,13 +232,16 @@ func (a *PayPalAdapter) authenticate(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("failed to read token response: %w", err)
 	}
+	if int64(len(respBody)) > maxAdapterResponseBytes {
+		return fmt.Errorf("token response exceeded maximum allowed size (%d bytes)", maxAdapterResponseBytes)
+	}
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(respBody))
+		return fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, domain.SanitizeAndTruncate(string(respBody), 256))
 	}
 
 	var tokenResp paypalTokenResponse
@@ -257,10 +271,17 @@ func (a *PayPalAdapter) clearToken() {
 	a.tokenExpiry = time.Time{}
 }
 
-// backoff sleeps for exponential backoff duration: 1s, 2s, 4s, 8s, 16s.
-func (a *PayPalAdapter) backoff(attempt int) {
+// backoff waits for exponential backoff duration (1s, 2s, 4s, 8s, 16s) or context cancellation.
+func (a *PayPalAdapter) backoff(ctx context.Context, attempt int) error {
 	duration := time.Duration(1<<uint(attempt)) * time.Second
-	time.Sleep(duration)
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // mapTransaction converts a PayPal transaction detail to a canonical IngestRequest.

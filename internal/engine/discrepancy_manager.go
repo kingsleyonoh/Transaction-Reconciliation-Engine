@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -124,12 +125,12 @@ func (m *DiscrepancyManager) PreventDuplicate(
 // 3. Resolve — mandatory resolution_note
 // ---------------------------------------------------------------------------
 
-// Resolve marks a discrepancy as resolved. Rejects empty resolution_note.
+// Resolve marks a discrepancy as resolved. Rejects empty or whitespace-only resolution_note.
 func (m *DiscrepancyManager) Resolve(ctx context.Context, id, resolvedBy, resolutionNote string) error {
-	if resolutionNote == "" {
+	if strings.TrimSpace(resolutionNote) == "" {
 		return fmt.Errorf("resolution_note is required — cannot silently close discrepancy")
 	}
-	return m.store.UpdateStatus(ctx, id, domain.StatusResolved, resolvedBy, resolutionNote)
+	return m.store.UpdateStatus(ctx, id, domain.StatusResolved, resolvedBy, strings.TrimSpace(resolutionNote))
 }
 
 // ---------------------------------------------------------------------------

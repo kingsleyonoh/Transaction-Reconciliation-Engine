@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 )
 
@@ -15,6 +16,14 @@ const (
 	CodeInternalError        = "INTERNAL_ERROR"
 	CodeReconciliationLocked = "RECONCILIATION_LOCKED"
 	CodeNotImplemented       = "NOT_IMPLEMENTED"
+	CodePayloadTooLarge      = "PAYLOAD_TOO_LARGE"
+)
+
+// Bounded request payload limits.
+const (
+	maxSingleJSONBodyBytes int64 = 1 << 20  // 1 MiB for single-resource JSON requests
+	maxBatchJSONBodyBytes  int64 = 10 << 20 // 10 MiB for batch JSON requests
+	maxUploadBodyBytes     int64 = 10 << 20 // 10 MiB for multipart bank statement uploads
 )
 
 // APIError is the standard error payload returned by all endpoints.
@@ -71,6 +80,29 @@ func NewInternalError(msg string) APIError {
 // NewReconciliationLockedError creates a RECONCILIATION_LOCKED error.
 func NewReconciliationLockedError(msg string) APIError {
 	return APIError{Code: CodeReconciliationLocked, Message: msg}
+}
+
+// NewPayloadTooLargeError creates a PAYLOAD_TOO_LARGE error.
+func NewPayloadTooLargeError(msg string) APIError {
+	return APIError{Code: CodePayloadTooLarge, Message: msg}
+}
+
+// --- Request decoding helpers ---
+
+// decodeJSONBody decodes a JSON request body bounded by maxBytes.
+// Returns (0, nil) on success, or the HTTP status code and structured APIError on failure.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst interface{}) (int, *APIError) {
+	limited := http.MaxBytesReader(w, r.Body, maxBytes)
+	if err := json.NewDecoder(limited).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apiErr := NewPayloadTooLargeError("request body exceeds maximum allowed size")
+			return http.StatusRequestEntityTooLarge, &apiErr
+		}
+		apiErr := NewValidationError("invalid JSON body", nil)
+		return http.StatusBadRequest, &apiErr
+	}
+	return 0, nil
 }
 
 // --- Response helpers ---

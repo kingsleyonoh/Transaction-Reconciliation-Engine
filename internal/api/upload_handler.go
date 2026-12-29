@@ -1,11 +1,17 @@
 package api
 
 import (
+	"errors"
 	"io"
 	"net/http"
 
 	"github.com/kingsleyonoh/transaction-reconciliation-engine/internal/adapter"
 	"github.com/kingsleyonoh/transaction-reconciliation-engine/internal/domain"
+)
+
+const (
+	maxUploadMemoryBytes = 4 << 20 // 4 MiB in-memory multipart buffer
+	maxUploadRecords     = 10000   // hard cap on parsed transactions per uploaded file
 )
 
 // FileUploadIngester handles both file parsing and transaction ingestion.
@@ -35,14 +41,25 @@ type uploadResponse struct {
 // Handler
 // ---------------------------------------------------------------------------
 
-// UploadHandler returns an http.HandlerFunc that accepts multipart file uploads,
+// UploadHandler returns an http.HandlerFunc that accepts bounded multipart file uploads,
 // delegates to the appropriate adapter for parsing, then ingests all transactions.
 func UploadHandler(ingester TransactionIngester, adapters map[string]adapter.SourceAdapter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Parse multipart form (max 32MB)
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
+		// Enforce hard upper bound on the entire multipart request body before parsing
+		// so attackers cannot exhaust disk or memory via oversized uploads.
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBodyBytes)
+
+		if err := r.ParseMultipartForm(maxUploadMemoryBytes); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				RespondError(w, http.StatusRequestEntityTooLarge, NewPayloadTooLargeError("uploaded file exceeds maximum allowed size of 10MB"))
+				return
+			}
 			RespondError(w, http.StatusBadRequest, NewValidationError("invalid multipart form", nil))
 			return
+		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
 		}
 
 		sourceID := r.FormValue("source_id")
@@ -58,9 +75,13 @@ func UploadHandler(ingester TransactionIngester, adapters map[string]adapter.Sou
 		}
 		defer file.Close()
 
-		data, err := io.ReadAll(file)
+		data, err := io.ReadAll(io.LimitReader(file, maxUploadBodyBytes+1))
 		if err != nil {
 			RespondError(w, http.StatusInternalServerError, NewInternalError("failed to read uploaded file"))
+			return
+		}
+		if int64(len(data)) > maxUploadBodyBytes {
+			RespondError(w, http.StatusRequestEntityTooLarge, NewPayloadTooLargeError("uploaded file exceeds maximum allowed size of 10MB"))
 			return
 		}
 
@@ -82,13 +103,34 @@ func UploadHandler(ingester TransactionIngester, adapters map[string]adapter.Sou
 			return
 		}
 
-		// Ingest all parsed transactions
+		if len(txns) > maxUploadRecords {
+			RespondError(w, http.StatusRequestEntityTooLarge, NewPayloadTooLargeError("uploaded file exceeds maximum allowed transaction count"))
+			return
+		}
+
+		// Ingest all parsed transactions (bulk when supported to avoid N+1 DB calls)
 		resp := uploadResponse{
 			FileName:     header.Filename,
 			RecordsTotal: len(txns),
 		}
 
 		ctx := r.Context()
+		if batchIngester, ok := ingester.(BatchTransactionIngester); ok {
+			results := batchIngester.IngestBatch(ctx, txns)
+			for _, result := range results {
+				switch result.Status {
+				case domain.IngestStatusCreated:
+					resp.RecordsCreated++
+				case domain.IngestStatusDuplicate:
+					resp.RecordsSkipped++
+				default:
+					resp.RecordsErrors++
+				}
+			}
+			RespondJSON(w, http.StatusOK, resp)
+			return
+		}
+
 		for _, txReq := range txns {
 			result, err := ingester.Ingest(ctx, txReq)
 			if err != nil {
